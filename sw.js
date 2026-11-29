@@ -7,9 +7,11 @@ let keyGeneration = null;
 const FEED_CONTEXT = 'paper5.workbench.live.v1';
 const FEED_RAW = 'https://raw.githubusercontent.com/returndmutc-ui/paper5-workbench/workbench-updates/live.bin';
 const FEED_API = 'https://api.github.com/repos/returndmutc-ui/paper5-workbench/contents/live.bin';
-async function liveFeed() {
+let liveRead = null, liveMemo = null;
+async function readLiveFeed(activeKey) {
   const minute = Math.floor(Date.now() / 60000);
-  const urls = [FEED_RAW + '?v=' + minute, FEED_API + '?ref=workbench-updates&v=' + minute];
+  // Branch-based raw CDN URLs may continue to resolve to the previous commit.
+  const urls = [FEED_API + '?ref=workbench-updates&v=' + minute, FEED_RAW + '?v=' + minute];
   for (const url of urls) {
     try {
       const headers = url.startsWith(FEED_API) ? {Accept: 'application/vnd.github.raw+json'} : {};
@@ -19,15 +21,33 @@ async function liveFeed() {
       const raw = new Uint8Array(await response.arrayBuffer());
       if (raw.byteLength < 29 || raw.byteLength > 1024 * 1024) continue;
       const clear = await crypto.subtle.decrypt({name:'AES-GCM', iv:raw.slice(0,12),
-        additionalData:new TextEncoder().encode(FEED_CONTEXT)}, key, raw.slice(12));
+        additionalData:new TextEncoder().encode(FEED_CONTEXT)}, activeKey, raw.slice(12));
       const text = await new Response(new Blob([clear]).stream().pipeThrough(new DecompressionStream('gzip'))).text();
       const message = JSON.parse(text);
-      if (message.schema !== FEED_CONTEXT || !message.study || !key) continue;
-      return new Response(JSON.stringify(message.study), {headers:{'Content-Type':'application/json; charset=utf-8',
-        'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}});
+      if (message.schema !== FEED_CONTEXT || message.study?.schema !== 'paper5.loco.workbench.v1'
+          || !Number.isFinite(Date.parse(message.study.collected_utc)) || key !== activeKey) continue;
+      return {body:JSON.stringify(message.study), time:Date.parse(message.study.collected_utc)};
     } catch { /* Try the second GitHub endpoint; the page also has an encrypted snapshot. */ }
   }
-  return new Response('Live update unavailable', {status:503,headers:{'Cache-Control':'no-store'}});
+  return null;
+}
+async function liveFeed() {
+  const activeKey=key;
+  if (!liveMemo || liveMemo.key!==activeKey || Date.now()-liveMemo.checked>=110000) {
+    if (!liveRead || liveRead.key!==activeKey) {
+      const entry={key:activeKey};
+      entry.promise=readLiveFeed(activeKey).finally(()=>{if(liveRead===entry)liveRead=null;});
+      liveRead=entry;
+    }
+    const fresh=await liveRead.promise;
+    if (fresh && key===activeKey) {
+      if (!liveMemo || liveMemo.key!==activeKey || fresh.time>=liveMemo.time) liveMemo={key:activeKey,...fresh};
+      liveMemo.checked=Date.now();
+    }
+  }
+  if (key && liveMemo?.key===key) return new Response(liveMemo.body,{headers:{'Content-Type':'application/json; charset=utf-8',
+    'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}});
+  return new Response('Live update unavailable',{status:503,headers:{'Cache-Control':'no-store'}});
 }
 const decode = text => Uint8Array.from(atob(text), c => c.charCodeAt(0));
 const mime = {'html':'text/html; charset=utf-8','js':'text/javascript; charset=utf-8','css':'text/css; charset=utf-8','json':'application/json; charset=utf-8','md':'text/plain; charset=utf-8','py':'text/plain; charset=utf-8'};
@@ -88,7 +108,7 @@ async function refreshCatalog() {
   if (!refreshing) refreshing = (async()=>{
     const config = await fetch(`${BASE}vault.json?minute=${Math.floor(Date.now()/60000)}`, {cache:'no-store'}).then(r=>{if(!r.ok)throw Error('Catalog unavailable');return r.json();});
     if (`${config.salt}:${config.iterations}` !== keyGeneration) {
-      key = null; manifest = null; keyGeneration = null;
+      key = null; manifest = null; keyGeneration = null; liveMemo = null; liveRead = null;
       for (const client of await self.clients.matchAll({includeUncontrolled:true})) if(client.url.startsWith(self.location.origin+BASE)) client.postMessage({type:'locked'});
       return;
     }
@@ -117,7 +137,7 @@ self.addEventListener('message', event => {
     event.waitUntil(task);
   }
   if (event.data?.type === 'lock') event.waitUntil((async()=>{
-    key = null; manifest = null;
+    key = null; manifest = null; liveMemo = null; liveRead = null;
     for (const client of await self.clients.matchAll({includeUncontrolled:true})) if(client.url.startsWith(self.location.origin+BASE)) client.postMessage({type:'locked'});
     event.ports[0]?.postMessage({ok:true});
   })());
