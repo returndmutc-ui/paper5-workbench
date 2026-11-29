@@ -4,6 +4,31 @@ const CACHE = 'paper5-ciphertext-v1';
 let key = null, manifest = null, loading = null, requesting = null;
 let catalogHash = null, updateHash = null, checkedAt = 0, refreshing = null;
 let keyGeneration = null;
+const FEED_CONTEXT = 'paper5.workbench.live.v1';
+const FEED_RAW = 'https://raw.githubusercontent.com/returndmutc-ui/paper5-workbench/workbench-updates/live.bin';
+const FEED_API = 'https://api.github.com/repos/returndmutc-ui/paper5-workbench/contents/live.bin';
+async function liveFeed() {
+  const minute = Math.floor(Date.now() / 60000);
+  const urls = [FEED_RAW + '?v=' + minute, FEED_API + '?ref=workbench-updates&v=' + minute];
+  for (const url of urls) {
+    try {
+      const headers = url.startsWith(FEED_API) ? {Accept: 'application/vnd.github.raw+json'} : {};
+      const response = await fetch(url, {headers, cache:'no-store', credentials:'omit',
+        referrerPolicy:'no-referrer', signal:AbortSignal.timeout(8000)});
+      if (!response.ok) continue;
+      const raw = new Uint8Array(await response.arrayBuffer());
+      if (raw.byteLength < 29 || raw.byteLength > 1024 * 1024) continue;
+      const clear = await crypto.subtle.decrypt({name:'AES-GCM', iv:raw.slice(0,12),
+        additionalData:new TextEncoder().encode(FEED_CONTEXT)}, key, raw.slice(12));
+      const text = await new Response(new Blob([clear]).stream().pipeThrough(new DecompressionStream('gzip'))).text();
+      const message = JSON.parse(text);
+      if (message.schema !== FEED_CONTEXT || !message.study || !key) continue;
+      return new Response(JSON.stringify(message.study), {headers:{'Content-Type':'application/json; charset=utf-8',
+        'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}});
+    } catch { /* Try the second GitHub endpoint; the page also has an encrypted snapshot. */ }
+  }
+  return new Response('Live update unavailable', {status:503,headers:{'Cache-Control':'no-store'}});
+}
 const decode = text => Uint8Array.from(atob(text), c => c.charCodeAt(0));
 const mime = {'html':'text/html; charset=utf-8','js':'text/javascript; charset=utf-8','css':'text/css; charset=utf-8','json':'application/json; charset=utf-8','md':'text/plain; charset=utf-8','py':'text/plain; charset=utf-8'};
 self.addEventListener('install', event => event.waitUntil(self.skipWaiting()));
@@ -130,6 +155,7 @@ async function serve(request) {
     if (request.mode === 'navigate') return fetch(`${BASE}index.html`, {cache:'no-store'});
     return new Response('Workbench locked', {status:401,headers:{'Cache-Control':'no-store'}});
   }
+  if (name === 'paper5-staged-dwpinn/loco-live.json') return liveFeed();
   if (!name || name.endsWith('/')) name += 'index.html';
   for (const [alias,target] of Object.entries(manifest.aliases)) if(name === alias || name.startsWith(alias+'/')) name = target+name.slice(alias.length);
   if (!manifest.entries[name] && manifest.redirects?.[name]) return Response.redirect(self.location.origin+BASE+manifest.redirects[name]+url.search,302);
